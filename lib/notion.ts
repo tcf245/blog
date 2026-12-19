@@ -4,6 +4,7 @@ import type { ExtendedRecordMap } from "notion-types";
 import { cache } from "react";
 import type { Lang } from "./i18n";
 import { mapImageUrl } from "./image-url";
+import { fillTableRows, tableIdsNeedingRows, type RawTableRow } from "./notion-table";
 import { imageSizeFromBytes, livePosts, normalizeHeadings, phoneSizedFormat } from "./post-utils";
 
 console.log(`[lib/notion.ts] Module loaded. NOTION_TOKEN is ${process.env.NOTION_TOKEN ? 'defined' : 'undefined'}`);
@@ -236,6 +237,42 @@ const addImageSizes = async (recordMap: ExtendedRecordMap): Promise<ExtendedReco
     return recordMap;
 };
 
+const fetchTableRows = async (tableId: string): Promise<RawTableRow[]> => {
+    const rows: RawTableRow[] = [];
+    let cursor: string | undefined;
+    do {
+        const res = await withRetry(
+            () => notion.blocks.children.list({
+                block_id: tableId,
+                start_cursor: cursor,
+            }),
+            3,
+            500,
+            `notion.blocks.children.list (table ${tableId})`,
+        );
+        rows.push(...(res.results as unknown as RawTableRow[]));
+        cursor = res.next_cursor ?? undefined;
+    } while (cursor);
+    return rows;
+};
+
+// notion-compat 7.12 omits `table_row.cells` (`case "table_row": break;`) and
+// `recordMap.raw.children` only contains top-level page blocks, so simple table
+// cells render empty. Fetch rows for affected tables and populate `properties`.
+const fillTables = async (recordMap: ExtendedRecordMap): Promise<ExtendedRecordMap> => {
+    const tableIds = tableIdsNeedingRows(recordMap);
+    if (tableIds.length === 0) return recordMap;
+    const rowLists = await Promise.all(
+        tableIds.map((tableId) =>
+            fetchTableRows(tableId).catch((err) => {
+                console.warn(`Failed to fetch table rows for ${tableId}`, err);
+                return [] as RawTableRow[];
+            }),
+        ),
+    );
+    return fillTableRows(recordMap, rowLists.flat());
+};
+
 export const getPageContent = cache(async (pageId: string) => {
     // Retry logic for fetching full page content (react-notion-x)
     const recordMap = await withRetry(
@@ -244,5 +281,5 @@ export const getPageContent = cache(async (pageId: string) => {
         2000,
         `notionCompat.getPage (${pageId})`
     );
-    return addImageSizes(normalizeHeadings(fixImageCaptions(recordMap)));
+    return addImageSizes(await fillTables(normalizeHeadings(fixImageCaptions(recordMap))));
 });
